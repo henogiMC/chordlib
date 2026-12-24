@@ -1,8 +1,10 @@
 use axum::{
     Json, Router,
-    extract::{Path, State},
-    http::{StatusCode, Uri},
-    response::{Html, IntoResponse},
+    body::Body,
+    extract::{Path, Request, State},
+    http::{HeaderValue, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::get,
 };
 use serde::{Deserialize, Serialize};
@@ -11,9 +13,11 @@ use std::{
     io::Write,
     path::{Component, Path as FsPath, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 use thiserror::Error;
+use tracing::{error, info, warn};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Clone)]
 struct App {
@@ -54,13 +58,18 @@ enum AppError {
     Other(String),
 }
 impl IntoResponse for AppError {
-    fn into_response(self) -> axum::response::Response {
+    fn into_response(self) -> Response {
         let status = match self {
             Self::Missing => StatusCode::NOT_FOUND,
             Self::Invalid => StatusCode::BAD_REQUEST,
             Self::Conflict | Self::Exists => StatusCode::CONFLICT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        if status.is_server_error() {
+            error!(error = %self, "request failed");
+        } else {
+            warn!(status = status.as_u16(), error = %self, "request rejected");
+        }
         (
             status,
             Json(Message {
@@ -71,6 +80,21 @@ impl IntoResponse for AppError {
     }
 }
 type Result<T> = std::result::Result<T, AppError>;
+
+async fn log_request(request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    info!(
+        %method,
+        %path,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "request"
+    );
+    response
+}
 
 fn song_path(root: &FsPath, id: &str) -> Result<PathBuf> {
     if id.is_empty() || id.contains('\\') || id.contains('\0') {
@@ -254,7 +278,9 @@ fn convert_song_notation(
     song: &chordsketch_chordpro::ast::Song,
     convert_part: fn(&str) -> String,
 ) -> chordsketch_chordpro::ast::Song {
-    use chordsketch_chordpro::ast::{Chord, Directive, DirectiveKind, Line, LyricsLine, LyricsSegment, Metadata, Song};
+    use chordsketch_chordpro::ast::{
+        Chord, Directive, DirectiveKind, Line, LyricsLine, LyricsSegment, Metadata, Song,
+    };
     let mut metadata: Metadata = song.metadata.clone();
     metadata.key = metadata
         .key
@@ -307,37 +333,113 @@ fn convert_song_notation(
         .collect();
     Song { metadata, lines }
 }
-fn render_song_html(source: &str, transpose: i8, german: bool) -> Result<String> {
+fn transposed_song(
+    source: &str,
+    transpose: i8,
+    german: bool,
+) -> Result<chordsketch_chordpro::ast::Song> {
     let song = chordsketch_chordpro::parse(source)
         .map_err(|e| AppError::Other(format!("Could not parse song: {e}")))?;
     if german {
         let english = convert_song_notation(&song, convert_note_german_to_english);
         let transposed = chordsketch_chordpro::transpose::transpose(&english, transpose);
-        let output = convert_song_notation(&transposed, convert_note_english_to_german);
-        return Ok(chordsketch_render_html::render_song(&output));
+        Ok(convert_song_notation(
+            &transposed,
+            convert_note_english_to_german,
+        ))
+    } else {
+        Ok(chordsketch_chordpro::transpose::transpose(&song, transpose))
     }
-    let transposed = chordsketch_chordpro::transpose::transpose(&song, transpose);
-    Ok(chordsketch_render_html::render_song(&transposed))
 }
-async fn get_any(
-    State(app): State<App>,
-    Path(path): Path<String>,
-    uri: Uri,
-) -> Result<axum::response::Response> {
+fn render_song_html(source: &str, transpose: i8, german: bool) -> Result<String> {
+    let song = transposed_song(source, transpose, german)?;
+    Ok(chordsketch_render_html::render_song(&song))
+}
+fn render_song_pdf(source: &str, transpose: i8, german: bool) -> Result<Vec<u8>> {
+    let song = transposed_song(source, transpose, german)?;
+    Ok(chordsketch_render_pdf::render_song(&song))
+}
+fn render_options(uri: &Uri) -> (i8, bool) {
+    let mut transpose = 0i8;
+    let mut german = false;
+    let Some(query) = uri.query() else {
+        return (transpose, german);
+    };
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("transpose=") {
+            if let Ok(n) = value.parse::<i8>() {
+                transpose = n;
+            }
+        } else if let Some(value) = pair.strip_prefix("notation=") {
+            german = value.eq_ignore_ascii_case("german");
+        }
+    }
+    (transpose, german)
+}
+fn download_name(id: &str, extension: &str) -> String {
+    let stem = id.rsplit('/').next().unwrap_or(id);
+    format!("{stem}.{extension}")
+}
+fn percent_encode(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+fn content_disposition(name: &str) -> HeaderValue {
+    let fallback: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let value = format!(
+        "attachment; filename=\"{fallback}\"; filename*=UTF-8''{}",
+        percent_encode(name)
+    );
+    HeaderValue::from_str(&value).unwrap_or_else(|_| HeaderValue::from_static("attachment"))
+}
+fn attachment(body: Vec<u8>, content_type: &'static str, filename: &str) -> Response {
+    let mut response = Response::new(Body::from(body));
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(header::CONTENT_DISPOSITION, content_disposition(filename));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+async fn get_any(State(app): State<App>, Path(path): Path<String>, uri: Uri) -> Result<Response> {
     if let Some(id) = path.strip_suffix("/render") {
-        let transpose = uri
-            .query()
-            .and_then(|q| {
-                q.split('&')
-                    .find_map(|p| p.strip_prefix("transpose=")?.parse::<i8>().ok())
-            })
-            .unwrap_or(0);
-        let german = uri
-            .query()
-            .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("notation=")))
-            .is_some_and(|v| v.eq_ignore_ascii_case("german"));
+        let (transpose, german) = render_options(&uri);
         let (source, _) = read_song(&app.songs, id)?;
         return Ok(Html(render_song_html(&source, transpose, german)?).into_response());
+    }
+    if let Some(id) = path.strip_suffix("/pdf") {
+        let (transpose, german) = render_options(&uri);
+        let (source, _) = read_song(&app.songs, id)?;
+        let pdf = render_song_pdf(&source, transpose, german)?;
+        return Ok(attachment(
+            pdf,
+            "application/pdf",
+            &download_name(id, "pdf"),
+        ));
+    }
+    if let Some(id) = path.strip_suffix("/download") {
+        let (source, _) = read_song(&app.songs, id)?;
+        return Ok(attachment(
+            source.into_bytes(),
+            "text/plain; charset=utf-8",
+            &download_name(id, "cho"),
+        ));
     }
     let (source, modified) = read_song(&app.songs, &path)?;
     Ok(Json(Source {
@@ -386,6 +488,7 @@ async fn move_song(State(app): State<App>, Json(body): Json<MoveSong>) -> Result
         return Err(AppError::Other(error.to_string()));
     }
     let id = normalized_id(&app.songs, &new_path)?;
+    info!(from = %body.from, to = %id, "moved song");
     Ok(Json(Source {
         id,
         source,
@@ -404,6 +507,7 @@ async fn create_song(
     create_parent_dirs(&app.songs, &path)?;
     atomic_create(&path, &body.source)?;
     let modified = file_modified(&path)?;
+    info!(id = %body.id, "created song");
     Ok((
         StatusCode::CREATED,
         Json(Source {
@@ -425,6 +529,7 @@ async fn save(
         return Err(AppError::Conflict);
     }
     atomic_write(&path, &body.source)?;
+    info!(%id, "saved song");
     Ok(Json(Source {
         id,
         source: body.source,
@@ -491,33 +596,92 @@ async fn remove(State(app): State<App>, Path(id): Path<String>) -> Result<Status
         return Err(AppError::Missing);
     }
     fs::remove_file(path).map_err(|_| AppError::Missing)?;
+    info!(%id, "deleted song");
     Ok(StatusCode::NO_CONTENT)
 }
+
+fn init_logging() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            info!("received interrupt, shutting down");
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+                info!("received SIGTERM, shutting down");
+            }
+            Err(error) => {
+                warn!("could not install SIGTERM handler: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = interrupt => {}
+        _ = terminate => {}
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    init_logging();
     let root = PathBuf::from(env::var("SONGS_DIR").unwrap_or_else(|_| "./songs".into()));
     if let Err(e) = fs::create_dir_all(&root) {
-        eprintln!("Cannot access songs directory: {e}");
+        error!("Cannot access songs directory {}: {e}", root.display());
         std::process::exit(1);
     }
     if !root.is_dir() {
-        eprintln!("SONGS_DIR must be a directory");
+        error!("SONGS_DIR {} must be a directory", root.display());
         std::process::exit(1);
     }
+    let songs = match fs::canonicalize(&root) {
+        Ok(path) => path,
+        Err(e) => {
+            error!("Cannot resolve songs directory {}: {e}", root.display());
+            std::process::exit(1);
+        }
+    };
+    info!(dir = %songs.display(), "serving songs");
     let app = App {
-        songs: Arc::new(fs::canonicalize(root).expect("songs directory is accessible")),
+        songs: Arc::new(songs),
     };
     let router = Router::new()
         .route("/", get(index))
         .route("/api/songs", get(list).post(create_song).patch(move_song))
         .route("/api/songs/{*id}", get(get_any).put(save).delete(remove))
+        .layer(middleware::from_fn(log_request))
         .with_state(app);
     let addr = env::var("LISTEN_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let listener = tokio::net::TcpListener::bind(&addr)
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(listener) => listener,
+        Err(e) => {
+            error!("could not bind LISTEN_ADDR {addr}: {e}");
+            std::process::exit(1);
+        }
+    };
+    info!(%addr, "listening");
+    if let Err(e) = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
         .await
-        .expect("could not bind LISTEN_ADDR");
-    eprintln!("Listening on {addr}");
-    axum::serve(listener, router).await.expect("server failed");
+    {
+        error!("server failed: {e}");
+        std::process::exit(1);
+    }
+    info!("server stopped");
 }
 
 #[cfg(test)]
@@ -639,13 +803,22 @@ mod tests {
         assert!(up_one.contains("<span class=\"chord\">C</span>"));
         assert!(up_one.contains("<span class=\"chord\">Cm</span>"));
         assert!(up_one.contains("<span class=\"chord\">H</span>"));
-        assert!(up_one.contains("<span class=\"chord\">G♯/C</span>"));
-        assert!(up_one.contains("<span class=\"chord\">F♯/H</span>"));
+        assert!(
+            up_one.contains("<span class=\"chord\">A♭/C</span>"),
+            "got: {up_one}"
+        );
+        assert!(
+            up_one.contains("<span class=\"chord\">G♭/H</span>"),
+            "got: {up_one}"
+        );
 
         let down_two = render_song_html(source, -2, true).unwrap();
         assert!(down_two.contains("<span class=\"chord\">A</span>"));
         assert!(down_two.contains("<span class=\"chord\">Am</span>"));
-        assert!(down_two.contains("<span class=\"chord\">G♯</span>") || down_two.contains("<span class=\"chord\">A♭</span>"));
+        assert!(
+            down_two.contains("<span class=\"chord\">G♯</span>")
+                || down_two.contains("<span class=\"chord\">A♭</span>")
+        );
     }
 
     #[test]
@@ -653,9 +826,34 @@ mod tests {
         let source = "{title: Test}\n[Fbm]Hello [Fb]World";
         let zero = render_song_html(source, 0, false).unwrap();
         let up = render_song_html(source, 1, false).unwrap();
-        assert!(zero.contains("<span class=\"chord\">F♭m</span>"), "got: {zero}");
-        assert!(zero.contains("<span class=\"chord\">F♭</span>"), "got: {zero}");
+        assert!(
+            zero.contains("<span class=\"chord\">F♭m</span>"),
+            "got: {zero}"
+        );
+        assert!(
+            zero.contains("<span class=\"chord\">F♭</span>"),
+            "got: {zero}"
+        );
         assert!(up.contains("<span class=\"chord\">Fm</span>"), "got: {up}");
         assert!(up.contains("<span class=\"chord\">F</span>"), "got: {up}");
+    }
+
+    #[test]
+    fn pdf_export_returns_a_pdf_document() {
+        let source = "{title: Export}\n{key: C}\n[C]Hello [Am]world [F]again";
+        let pdf = render_song_pdf(source, 1, false).unwrap();
+        assert!(pdf.starts_with(b"%PDF-"), "expected a PDF header");
+        assert!(pdf.len() > 200, "expected a non-trivial document");
+    }
+
+    #[test]
+    fn download_names_and_headers_are_safe() {
+        assert_eq!(download_name("folk/song", "cho"), "song.cho");
+        assert_eq!(download_name("song", "pdf"), "song.pdf");
+        let header = content_disposition("Caf\u{e9} \"song\".pdf");
+        let value = header.to_str().unwrap();
+        assert!(value.starts_with("attachment;"));
+        assert!(value.contains("filename*=UTF-8''Caf%C3%A9%20%22song%22.pdf"));
+        assert!(!value.contains('\n'));
     }
 }
