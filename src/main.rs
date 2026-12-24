@@ -200,6 +200,125 @@ async fn index() -> impl IntoResponse {
 async fn list(State(app): State<App>) -> Json<Vec<Song>> {
     Json(enumerate(&app.songs))
 }
+fn convert_note_german_to_english(s: &str) -> String {
+    let mut chars = s.chars().peekable();
+    match chars.next() {
+        Some('H') => {
+            let mut out = String::from("B");
+            out.extend(chars);
+            out
+        }
+        Some('B') => match chars.peek() {
+            Some('b') => s.to_owned(),
+            Some('#') => {
+                chars.next();
+                let mut out = String::from("B");
+                out.extend(chars);
+                out
+            }
+            _ => {
+                let mut out = String::from("Bb");
+                out.extend(chars);
+                out
+            }
+        },
+        _ => s.to_owned(),
+    }
+}
+fn convert_note_english_to_german(s: &str) -> String {
+    let mut chars = s.chars().peekable();
+    match chars.next() {
+        Some('B') => match chars.peek() {
+            Some('b') => {
+                chars.next();
+                let mut out = String::from("B");
+                out.extend(chars);
+                out
+            }
+            _ => {
+                let mut out = String::from("H");
+                out.extend(chars);
+                out
+            }
+        },
+        _ => s.to_owned(),
+    }
+}
+fn convert_chord_name(name: &str, convert_part: fn(&str) -> String) -> String {
+    match name.split_once('/') {
+        Some((chord, bass)) => format!("{}/{}", convert_part(chord), convert_part(bass)),
+        None => convert_part(name),
+    }
+}
+fn convert_song_notation(
+    song: &chordsketch_chordpro::ast::Song,
+    convert_part: fn(&str) -> String,
+) -> chordsketch_chordpro::ast::Song {
+    use chordsketch_chordpro::ast::{Chord, Directive, DirectiveKind, Line, LyricsLine, LyricsSegment, Metadata, Song};
+    let mut metadata: Metadata = song.metadata.clone();
+    metadata.key = metadata
+        .key
+        .as_deref()
+        .map(|k| convert_chord_name(k, convert_part));
+    let lines = song
+        .lines
+        .iter()
+        .map(|line| match line {
+            Line::Lyrics(lyrics) => Line::Lyrics(LyricsLine {
+                segments: lyrics
+                    .segments
+                    .iter()
+                    .map(|seg| LyricsSegment {
+                        chord: seg.chord.as_ref().map(|c| {
+                            let converted = convert_chord_name(&c.name, convert_part);
+                            let mut next = Chord::new(converted);
+                            next.display = c
+                                .display
+                                .as_deref()
+                                .map(|d| convert_chord_name(d, convert_part));
+                            next
+                        }),
+                        text: seg.text.clone(),
+                        spans: seg.spans.clone(),
+                        source_column: seg.source_column,
+                    })
+                    .collect(),
+            }),
+            Line::Directive(d) => {
+                let value = match (&d.kind, d.value.as_deref()) {
+                    (DirectiveKind::Key, Some(v)) => Some(convert_chord_name(v, convert_part)),
+                    (DirectiveKind::Define | DirectiveKind::ChordDirective, Some(v))
+                        if v.starts_with('[') && v.ends_with(']') =>
+                    {
+                        let inner = &v[1..v.len() - 1];
+                        Some(format!("[{}]", convert_chord_name(inner, convert_part)))
+                    }
+                    _ => d.value.clone(),
+                };
+                Line::Directive(Directive {
+                    name: d.name.clone(),
+                    value,
+                    kind: d.kind.clone(),
+                    selector: d.selector.clone(),
+                })
+            }
+            other => other.clone(),
+        })
+        .collect();
+    Song { metadata, lines }
+}
+fn render_song_html(source: &str, transpose: i8, german: bool) -> Result<String> {
+    let song = chordsketch_chordpro::parse(source)
+        .map_err(|e| AppError::Other(format!("Could not parse song: {e}")))?;
+    if german {
+        let english = convert_song_notation(&song, convert_note_german_to_english);
+        let transposed = chordsketch_chordpro::transpose::transpose(&english, transpose);
+        let output = convert_song_notation(&transposed, convert_note_english_to_german);
+        return Ok(chordsketch_render_html::render_song(&output));
+    }
+    let transposed = chordsketch_chordpro::transpose::transpose(&song, transpose);
+    Ok(chordsketch_render_html::render_song(&transposed))
+}
 async fn get_any(
     State(app): State<App>,
     Path(path): Path<String>,
@@ -213,11 +332,12 @@ async fn get_any(
                     .find_map(|p| p.strip_prefix("transpose=")?.parse::<i8>().ok())
             })
             .unwrap_or(0);
+        let german = uri
+            .query()
+            .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("notation=")))
+            .is_some_and(|v| v.eq_ignore_ascii_case("german"));
         let (source, _) = read_song(&app.songs, id)?;
-        let song = chordsketch_chordpro::parse(&source)
-            .map_err(|e| AppError::Other(format!("Could not parse song: {e}")))?;
-        let transposed = chordsketch_chordpro::transpose::transpose(&song, transpose);
-        return Ok(Html(chordsketch_render_html::render_song(&transposed)).into_response());
+        return Ok(Html(render_song_html(&source, transpose, german)?).into_response());
     }
     let (source, modified) = read_song(&app.songs, &path)?;
     Ok(Json(Source {
@@ -503,5 +623,39 @@ mod tests {
         assert!(down_html.contains("Bb") || down_html.contains("B♭"));
         assert!(source.contains("[C]Hello"));
         assert!(!source.contains("[D]Hello"));
+    }
+
+    #[test]
+    fn german_notation_round_trips_and_transposes_h_and_b() {
+        let source = "{title: German}\n{key: Hm}\n[H]one [Hm]two [B]three [G/H]four [F/B]five";
+        let same = render_song_html(source, 0, true).unwrap();
+        assert!(same.contains("<span class=\"chord\">H</span>"));
+        assert!(same.contains("<span class=\"chord\">Hm</span>"));
+        assert!(same.contains("<span class=\"chord\">B</span>"));
+        assert!(same.contains("<span class=\"chord\">G/H</span>"));
+        assert!(same.contains("<span class=\"chord\">F/B</span>"));
+
+        let up_one = render_song_html(source, 1, true).unwrap();
+        assert!(up_one.contains("<span class=\"chord\">C</span>"));
+        assert!(up_one.contains("<span class=\"chord\">Cm</span>"));
+        assert!(up_one.contains("<span class=\"chord\">H</span>"));
+        assert!(up_one.contains("<span class=\"chord\">G♯/C</span>"));
+        assert!(up_one.contains("<span class=\"chord\">F♯/H</span>"));
+
+        let down_two = render_song_html(source, -2, true).unwrap();
+        assert!(down_two.contains("<span class=\"chord\">A</span>"));
+        assert!(down_two.contains("<span class=\"chord\">Am</span>"));
+        assert!(down_two.contains("<span class=\"chord\">G♯</span>") || down_two.contains("<span class=\"chord\">A♭</span>"));
+    }
+
+    #[test]
+    fn fbm_chord_renders_with_flat_intact_at_zero_and_transposes() {
+        let source = "{title: Test}\n[Fbm]Hello [Fb]World";
+        let zero = render_song_html(source, 0, false).unwrap();
+        let up = render_song_html(source, 1, false).unwrap();
+        assert!(zero.contains("<span class=\"chord\">F♭m</span>"), "got: {zero}");
+        assert!(zero.contains("<span class=\"chord\">F♭</span>"), "got: {zero}");
+        assert!(up.contains("<span class=\"chord\">Fm</span>"), "got: {up}");
+        assert!(up.contains("<span class=\"chord\">F</span>"), "got: {up}");
     }
 }
