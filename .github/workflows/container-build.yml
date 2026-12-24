@@ -8,7 +8,6 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   build:
@@ -29,6 +28,12 @@ jobs:
             echo "publish=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Set lowercase image name
+        id: image
+        run: |
+          LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "ref=${{ env.REGISTRY }}/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+
       - name: Log in to GHCR
         if: steps.meta.outputs.publish == 'true'
         uses: docker/login-action@v3
@@ -37,22 +42,16 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Set lowercase image name
-        id: image
-        run: |
-            LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-            echo "ref=${{ env.REGISTRY }}/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
-
       - name: Build container image
         run: |
           podman build \
             --file Containerfile \
-            --tag "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" \
-            --tag "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}" \
+            --tag "${{ steps.image.outputs.ref }}:latest" \
+            --tag "${{ steps.image.outputs.ref }}:${{ github.sha }}" \
             .
 
       - name: Push container image
         if: steps.meta.outputs.publish == 'true'
         run: |
-          podman push "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
-          podman push "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          podman push "${{ steps.image.outputs.ref }}:latest"
+          podman push "${{ steps.image.outputs.ref }}:${{ github.sha }}"
