@@ -37,6 +37,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set lowercase image name
+        id: image
+        run: |
+            LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+            echo "ref=${{ env.REGISTRY }}/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+
       - name: Build container image
         run: |
           podman build \
